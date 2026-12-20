@@ -16,7 +16,7 @@ export default function InputDialog({defaultURL, open, setOpen, submitCallback})
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent>
+      <DialogContent className="w-[calc(100%-2rem)] max-w-md rounded-lg">
         <DialogHeader>
           <DialogTitle>Enter Image URL</DialogTitle>
           <DialogDescription>
@@ -24,15 +24,25 @@ export default function InputDialog({defaultURL, open, setOpen, submitCallback})
           </DialogDescription>
         </DialogHeader>
         <Input
+          type="url"
+          inputMode="url"
           value={url}
           onChange={(e) => setURL(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && url.trim()) {
+              submitCallback(url.trim());
+              setOpen(false);
+            }
+          }}
           placeholder="https://example.com/image.jpg"
         />
-        <DialogFooter>
+        <DialogFooter className="gap-2 sm:gap-0">
           <Button variant="outline" onClick={() => setOpen(false)}>
             Cancel
           </Button>
-          <Button onClick={()=>{submitCallback(url);setOpen(false)}}>Load Image</Button>
+          <Button onClick={() => { submitCallback(url.trim()); setOpen(false); }}>
+            Load Image
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

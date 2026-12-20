@@ -43,13 +43,13 @@ import {
   maskCanvasToFloat32Array
 } from "@/lib/imageutils";
 
-export default function Home() {
-  // resize+pad all images to 1024x1024
-  const imageSize = { w: 1024, h: 1024 };
-  const maskSize = { w: 256, h: 256 };
+const IMAGE_SIZE = { w: 1024, h: 1024 };
+const MASK_SIZE = { w: 256, h: 256 };
 
+export default function Home() {
   // state
   const [device, setDevice] = useState(null);
+  const [modelReady, setModelReady] = useState(false);
   const [loading, setLoading] = useState(false);
   const [imageEncoded, setImageEncoded] = useState(false);
   const [status, setStatus] = useState("");
@@ -72,20 +72,9 @@ export default function Home() {
   const [inputDialogOpen, setInputDialogOpen] = useState(false);
   const inputDialogDefaultURL = "https://upload.wikimedia.org/wikipedia/commons/9/96/Pro_Air_Martin_404_N255S.jpg"
 
-  // Start encoding image
-  const encodeImageClick = async () => {
-    samWorker.current.postMessage({
-      type: "encodeImage",
-      data: canvasToFloat32Array(resizeCanvas(image, imageSize)),
-    });
-
-    setLoading(true);
-    setStatus("Encoding");
-  };
-
   // Start decoding, prompt with mouse coords
   const imageClick = (event) => {
-    if (!imageEncoded) return;
+    if (!imageEncoded || loading) return;
 
     event.preventDefault();
     console.log(event.button);
@@ -95,15 +84,15 @@ export default function Home() {
 
     // input image will be resized to 1024x1024 -> normalize mouse pos to 1024x1024
     const point = {
-      x: ((event.clientX - rect.left) / canvas.width) * imageSize.w,
-      y: ((event.clientY - rect.top) / canvas.height) * imageSize.h,
+      x: ((event.clientX - rect.left) / canvas.width) * IMAGE_SIZE.w,
+      y: ((event.clientY - rect.top) / canvas.height) * IMAGE_SIZE.h,
       label: event.button === 0 ? 1 : 0,
     };
     pointsRef.current.push(point);
 
     // do we have a mask already? ie. a refinement click?
     if (prevMaskArray) {
-      const maskShape = [1, 1, maskSize.w, maskSize.h]
+      const maskShape = [1, 1, MASK_SIZE.w, MASK_SIZE.h]
 
       samWorker.current.postMessage({
         type: "decodeMask",
@@ -139,7 +128,7 @@ export default function Home() {
     }
     const bestMaskArray = sliceTensor({ data: masks, dims }, bestMaskIdx);
     let bestMaskCanvas = float32ArrayToCanvas(bestMaskArray, width, height);
-    bestMaskCanvas = resizeCanvas(bestMaskCanvas, imageSize);
+    bestMaskCanvas = resizeCanvas(bestMaskCanvas, IMAGE_SIZE);
 
     setMask(bestMaskCanvas);
     setPrevMaskArray(bestMaskArray);
@@ -153,10 +142,12 @@ export default function Home() {
       const { success, device } = data;
 
       if (success) {
-        setLoading(false);
         setDevice(device);
-        setStatus("Encode image");
+        setModelReady(true);
+        setLoading(false);
+        setStatus("Loading image");
       } else {
+        setLoading(false);
         setStatus("Error (check JS console)");
       }
     } else if (type == "downloadInProgress" || type == "loadingInProgress") {
@@ -198,21 +189,21 @@ export default function Home() {
 
   // New image: From File
   const handleFileUpload = (e) => {
-    const file = e.target.files[0]
-    const dataURL = window.URL.createObjectURL(file)
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const dataURL = window.URL.createObjectURL(file);
 
-    resetState()
-    setStatus("Encode image")
-    setImageURL(dataURL)
+    resetState();
+    setStatus("Loading image");
+    setImageURL(dataURL);
+    e.target.value = "";
   }
 
   // New image: From URL 
   const handleUrl = (urlText) => {
-    const dataURL = urlText;
-
-    resetState()
-    setStatus("Encode image");
-    setImageURL(dataURL);
+    resetState();
+    setStatus("Loading image");
+    setImageURL(urlText);
   };
 
   function handleRequestStats() {
@@ -235,41 +226,58 @@ export default function Home() {
 
   // Load image, pad to square and store in offscreen canvas
   useEffect(() => {
-    if (imageURL) {
-      const img = new Image();
-      img.crossOrigin = "anonymous";
-      img.src = imageURL;
-      img.onload = function () {
-        const largestDim =
-          img.naturalWidth > img.naturalHeight
-            ? img.naturalWidth
-            : img.naturalHeight;
-        const box = resizeAndPadBox(
-          { h: img.naturalHeight, w: img.naturalWidth },
-          { h: largestDim, w: largestDim }
+    if (!imageURL) return;
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.src = imageURL;
+    img.onload = function () {
+      if (cancelled) return;
+      const largestDim =
+        img.naturalWidth > img.naturalHeight
+          ? img.naturalWidth
+          : img.naturalHeight;
+      const box = resizeAndPadBox(
+        { h: img.naturalHeight, w: img.naturalWidth },
+        { h: largestDim, w: largestDim }
+      );
+
+      const canvas = document.createElement("canvas");
+      canvas.width = largestDim;
+      canvas.height = largestDim;
+
+      canvas
+        .getContext("2d")
+        .drawImage(
+          img,
+          0,
+          0,
+          img.naturalWidth,
+          img.naturalHeight,
+          box.x,
+          box.y,
+          box.w,
+          box.h
         );
-
-        const canvas = document.createElement("canvas");
-        canvas.width = largestDim;
-        canvas.height = largestDim;
-
-        canvas
-          .getContext("2d")
-          .drawImage(
-            img,
-            0,
-            0,
-            img.naturalWidth,
-            img.naturalHeight,
-            box.x,
-            box.y,
-            box.w,
-            box.h
-          );
-        setImage(canvas);
-      };
-    }
+      setImage(canvas);
+    };
+    return () => {
+      cancelled = true;
+    };
   }, [imageURL]);
+
+  // Auto-encode whenever model is ready and image loads/changes
+  useEffect(() => {
+    if (!modelReady || !image || !samWorker.current) return;
+    const payload = canvasToFloat32Array(resizeCanvas(image, IMAGE_SIZE));
+    samWorker.current.postMessage(
+      { type: "encodeImage", data: payload },
+      [payload.float32Array.buffer]
+    );
+    setImageEncoded(false);
+    setLoading(true);
+    setStatus("Encoding");
+  }, [modelReady, image]);
 
   // Offscreen canvas changed, draw it
   useEffect(() => {
@@ -366,22 +374,17 @@ export default function Home() {
               </a>.
             </p>
             <p>
-              <strong>How to use:</strong> Upload an image or paste a URL → click <em>Encode image</em> → left-click objects to select, right-click to deselect → download the crop.
+              <strong>How to use:</strong> Upload an image or paste a URL → left-click objects to select, right-click to deselect → download the crop.
             </p>
           </CardDescription>
         </CardHeader>
         <CardContent>
           <div className="flex flex-col gap-4">
             <div className="flex justify-between gap-4">
-              <Button
-                onClick={encodeImageClick}
-                disabled={loading || imageEncoded}
-              >
-                <p className="flex items-center gap-2">
-                  {loading && <LoaderCircle className="animate-spin w-6 h-6" />}
-                  {status}
-                </p>
-              </Button>
+              <div className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
+                {loading && <LoaderCircle className="animate-spin w-5 h-5" />}
+                <span>{status}</span>
+              </div>
               <div className="flex gap-1">
                 <Button 
                   onClick={()=>{fileInputEl.current.click()}} 

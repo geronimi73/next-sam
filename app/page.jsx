@@ -480,6 +480,10 @@ export default function Home() {
                 </Button>
               </div>
             </div>
+            <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground min-h-[20px]">
+              {loading && <LoaderCircle className="animate-spin w-3.5 h-3.5 shrink-0" />}
+              <span>{status}</span>
+            </div>
             <canvas
               ref={canvasEl}
               width={512}
@@ -491,11 +495,7 @@ export default function Home() {
                 imageClick(event);
               }}
             />
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground min-h-[20px]">
-                {loading && <LoaderCircle className="animate-spin w-3.5 h-3.5 shrink-0" />}
-                <span>{status}</span>
-              </div>
+            <div className="flex justify-end pt-0.5">
               <Button
                 onClick={handleRequestStats}
                 variant="ghost"

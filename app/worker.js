@@ -25,27 +25,41 @@ self.onmessage = async (e) => {
     self.postMessage({ type: "pong", data: report });
     self.postMessage({ type: "stats", data: stats });
   } else if (type === "encodeImage") {
-    const startTime = performance.now();
-    await sam.encodeImage(data.float32Array);
-    const durationMs = performance.now() - startTime;
-    stats.encodeImageTimes.push(durationMs);
+    try {
+      const startTime = performance.now();
+      await sam.encodeImage(data.float32Array);
+      const durationMs = performance.now() - startTime;
+      stats.encodeImageTimes.push(durationMs);
 
-    self.postMessage({
-      type: "encodeImageDone",
-      data: { durationMs },
-    });
-    self.postMessage({ type: "stats", data: stats });
+      self.postMessage({
+        type: "encodeImageDone",
+        data: { durationMs },
+      });
+      self.postMessage({ type: "stats", data: stats });
+    } catch (err) {
+      self.postMessage({
+        type: "error",
+        data: { message: err?.message || String(err) },
+      });
+    }
   } else if (type === "decodeMask") {
-    const { points, maskArray } = data;
-    const startTime = performance.now();
-    const res = await sam.decode(points, maskArray);
-    stats.decodeTimes.push(performance.now() - startTime);
+    try {
+      const { points, maskArray } = data;
+      const startTime = performance.now();
+      const res = await sam.decode(points, maskArray);
+      stats.decodeTimes.push(performance.now() - startTime);
 
-    self.postMessage(
-      { type: "decodeMaskResult", data: res },
-      [res.masks.buffer, res.iouPredictions.buffer]
-    );
-    self.postMessage({ type: "stats", data: stats });
+      self.postMessage(
+        { type: "decodeMaskResult", data: res },
+        [res.masks.buffer, res.iouPredictions.buffer]
+      );
+      self.postMessage({ type: "stats", data: stats });
+    } catch (err) {
+      self.postMessage({
+        type: "error",
+        data: { message: err?.message || String(err) },
+      });
+    }
   } else if (type === "stats") {
     self.postMessage({ type: "stats", data: stats });
   } else {

@@ -24,11 +24,12 @@ import HeaderLinks from "@/components/ui/header-links.jsx";
 import { Button } from "@/components/ui/button";
 import {
   LoaderCircle,
-  Crop,
   ImageUp,
   ImageDown,
-  LoaderPinwheel,
   Fan,
+  Plus,
+  Minus,
+  RotateCcw,
 } from "lucide-react";
 
 // Image manipulations
@@ -45,6 +46,7 @@ import {
 
 const IMAGE_SIZE = { w: 1024, h: 1024 };
 const MASK_SIZE = { w: 256, h: 256 };
+const MAX_CANVAS_DIM = 2048;
 
 export default function Home() {
   // state
@@ -53,6 +55,7 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [imageEncoded, setImageEncoded] = useState(false);
   const [status, setStatus] = useState("");
+  const [clickMode, setClickMode] = useState(1); // 1 = include, 0 = exclude
 
   // web worker, image and mask
   const samWorker = useRef(null);
@@ -65,6 +68,7 @@ export default function Home() {
   const canvasEl = useRef(null);
   const fileInputEl = useRef(null);
   const pointsRef = useRef([]);
+  const uploadUrlRef = useRef(null);
 
   const [stats, setStats] = useState(null);
 
@@ -72,21 +76,20 @@ export default function Home() {
   const [inputDialogOpen, setInputDialogOpen] = useState(false);
   const inputDialogDefaultURL = "https://upload.wikimedia.org/wikipedia/commons/9/96/Pro_Air_Martin_404_N255S.jpg"
 
-  // Start decoding, prompt with mouse coords
+  // Start decoding, prompt with normalized mouse/touch coords
   const imageClick = (event) => {
     if (!imageEncoded || loading) return;
 
     event.preventDefault();
-    console.log(event.button);
 
     const canvas = canvasEl.current;
-    const rect = event.target.getBoundingClientRect();
-
-    // input image will be resized to 1024x1024 -> normalize mouse pos to 1024x1024
+    const rect = canvas.getBoundingClientRect();
+    const x = ((event.clientX - rect.left) / rect.width) * IMAGE_SIZE.w;
+    const y = ((event.clientY - rect.top) / rect.height) * IMAGE_SIZE.h;
     const point = {
-      x: ((event.clientX - rect.left) / canvas.width) * IMAGE_SIZE.w,
-      y: ((event.clientY - rect.top) / canvas.height) * IMAGE_SIZE.h,
-      label: event.button === 0 ? 1 : 0,
+      x: Math.max(0, Math.min(IMAGE_SIZE.w, x)),
+      y: Math.max(0, Math.min(IMAGE_SIZE.h, y)),
+      label: event.button === 2 ? 0 : clickMode,
     };
     pointsRef.current.push(point);
 
@@ -164,44 +167,67 @@ export default function Home() {
       setStatus("Ready. Click on image");
     } else if (type == "stats") {
       setStats(data);
+    } else if (type == "error") {
+      setLoading(false);
+      setStatus(`Error: ${data?.message || "unknown"}`);
     }
   };
 
-  // Crop image with mask
-  const cropClick = (event) => {
-    const link = document.createElement("a");
-    link.href = maskImageCanvas(image, mask).toDataURL();
-    link.download = "crop.png";
-
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  // Crop image with mask (use Blob instead of large base64 data URL for mobile memory)
+  const cropClick = () => {
+    if (!image || !mask) return;
+    maskImageCanvas(image, mask).toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "crop.png";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }, "image/png");
   };
 
-  // Reset all the image-based state: points, mask, offscreen canvases .. 
+  // Clear current selection points/mask without re-encoding
+  const clearSelection = () => {
+    pointsRef.current = [];
+    setMask(null);
+    setPrevMaskArray(null);
+  };
+
+  // Reset all the image-based state: points, mask, offscreen canvases ..
   const resetState = () => {
     pointsRef.current = [];
     setImage(null);
     setMask(null);
     setPrevMaskArray(null);
     setImageEncoded(false);
-  }
+  };
 
   // New image: From File
   const handleFileUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (uploadUrlRef.current) URL.revokeObjectURL(uploadUrlRef.current);
     const dataURL = window.URL.createObjectURL(file);
+    uploadUrlRef.current = dataURL;
 
     resetState();
+    setLoading(true);
     setStatus("Loading image");
     setImageURL(dataURL);
     e.target.value = "";
-  }
+  };
 
-  // New image: From URL 
+  // New image: From URL
   const handleUrl = (urlText) => {
+    if (uploadUrlRef.current) {
+      URL.revokeObjectURL(uploadUrlRef.current);
+      uploadUrlRef.current = null;
+    }
     resetState();
+    setLoading(true);
     setStatus("Loading image");
     setImageURL(urlText);
   };
@@ -224,7 +250,7 @@ export default function Home() {
     }
   }, [onWorkerMessage, handleDecodingResults]);
 
-  // Load image, pad to square and store in offscreen canvas
+  // Load image, pad to square (capped at 2048px to prevent mobile camera OOM)
   useEffect(() => {
     if (!imageURL) return;
     let cancelled = false;
@@ -233,18 +259,16 @@ export default function Home() {
     img.src = imageURL;
     img.onload = function () {
       if (cancelled) return;
-      const largestDim =
-        img.naturalWidth > img.naturalHeight
-          ? img.naturalWidth
-          : img.naturalHeight;
+      const largestDim = Math.max(img.naturalWidth, img.naturalHeight);
+      const targetDim = Math.min(largestDim, MAX_CANVAS_DIM);
       const box = resizeAndPadBox(
         { h: img.naturalHeight, w: img.naturalWidth },
-        { h: largestDim, w: largestDim }
+        { h: targetDim, w: targetDim }
       );
 
       const canvas = document.createElement("canvas");
-      canvas.width = largestDim;
-      canvas.height = largestDim;
+      canvas.width = targetDim;
+      canvas.height = targetDim;
 
       canvas
         .getContext("2d")
@@ -261,10 +285,22 @@ export default function Home() {
         );
       setImage(canvas);
     };
+    img.onerror = function () {
+      if (cancelled) return;
+      setLoading(false);
+      setStatus("Failed to load image");
+    };
     return () => {
       cancelled = true;
     };
   }, [imageURL]);
+
+  // Revoke any uploaded blob URL on unmount
+  useEffect(() => {
+    return () => {
+      if (uploadUrlRef.current) URL.revokeObjectURL(uploadUrlRef.current);
+    };
+  }, []);
 
   // Auto-encode whenever model is ready and image loads/changes
   useEffect(() => {
@@ -279,43 +315,26 @@ export default function Home() {
     setStatus("Encoding");
   }, [modelReady, image]);
 
-  // Offscreen canvas changed, draw it
+  // Redraw display canvas whenever image or mask changes (includes point markers)
   useEffect(() => {
-    if (image) {
-      const canvas = canvasEl.current;
-      const ctx = canvas.getContext("2d");
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(
-        image,
-        0,
-        0,
-        image.width,
-        image.height,
-        0,
-        0,
-        canvas.width,
-        canvas.height
-      );
-    }
-  }, [image]);
+    const canvas = canvasEl.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!image) return;
 
-  // Mask changed, draw original image and mask on top with some alpha
-  useEffect(() => {
+    ctx.drawImage(
+      image,
+      0,
+      0,
+      image.width,
+      image.height,
+      0,
+      0,
+      canvas.width,
+      canvas.height
+    );
     if (mask) {
-      const canvas = canvasEl.current;
-      const ctx = canvas.getContext("2d");
-
-      ctx.drawImage(
-        image,
-        0,
-        0,
-        image.width,
-        image.height,
-        0,
-        0,
-        canvas.width,
-        canvas.height
-      );
       ctx.globalAlpha = 0.7;
       ctx.drawImage(
         mask,
@@ -330,30 +349,41 @@ export default function Home() {
       );
       ctx.globalAlpha = 1;
     }
+    for (const pt of pointsRef.current) {
+      const px = (pt.x / IMAGE_SIZE.w) * canvas.width;
+      const py = (pt.y / IMAGE_SIZE.h) * canvas.height;
+      ctx.beginPath();
+      ctx.arc(px, py, 6, 0, Math.PI * 2);
+      ctx.fillStyle = pt.label === 1 ? "#22c55e" : "#ef4444";
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#ffffff";
+      ctx.stroke();
+    }
   }, [mask, image]);
 
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen bg-background p-4">
+    <div className="flex flex-col items-center justify-center min-h-screen bg-background p-2 sm:p-4">
       <Card className="w-full max-w-2xl">
         <HeaderLinks
           githubUrl="https://github.com/geronimi73/next-sam"
           blogUrl="https://geronimo-labs.com/blog/"
         />
-        <CardHeader>
+        <CardHeader className="p-4 sm:p-6">
           <CardTitle>
             <div className="flex flex-col gap-2">
-              <p>
+              <p className="text-lg sm:text-xl leading-tight">
                 Clientside Image Segmentation with WebGPU / WASM and Meta's SAM2
               </p>
               <p
                 className={cn(
-                  "flex gap-1 items-center",
+                  "flex gap-1.5 items-center text-sm font-medium",
                   device ? "visible" : "invisible"
                 )}
               >
                 <Fan
                   color="#000"
-                  className="w-6 h-6 animate-[spin_2.5s_linear_infinite] direction-reverse"
+                  className="w-4 h-4 sm:w-5 sm:h-5 animate-[spin_2.5s_linear_infinite] direction-reverse shrink-0"
                 />
                 Running on {device}
               </p>
@@ -374,61 +404,114 @@ export default function Home() {
               </a>.
             </p>
             <p>
-              <strong>How to use:</strong> Upload an image or paste a URL → left-click objects to select, right-click to deselect → download the crop.
+              <strong>How to use:</strong> Upload an image or paste a URL → tap or click objects to include, switch to <em>Exclude</em> (or right-click on desktop) to remove areas → download the crop.
             </p>
           </CardDescription>
         </CardHeader>
-        <CardContent>
-          <div className="flex flex-col gap-4">
-            <div className="flex justify-between gap-4">
-              <div className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
-                {loading && <LoaderCircle className="animate-spin w-5 h-5" />}
-                <span>{status}</span>
+        <CardContent className="p-4 pt-0 sm:p-6 sm:pt-0">
+          <div className="w-full max-w-[512px] mx-auto flex flex-col gap-2.5">
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div className="flex items-center justify-between sm:justify-start gap-1.5">
+                <div className="inline-flex items-center rounded-md bg-muted p-0.5" role="group" aria-label="Selection mode">
+                  <button
+                    type="button"
+                    className={cn(
+                      "inline-flex items-center gap-1 h-7 px-2.5 text-xs font-medium rounded-sm transition-colors disabled:opacity-50",
+                      clickMode === 1
+                        ? "bg-background text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                    onClick={() => setClickMode(1)}
+                    disabled={!imageEncoded}
+                  >
+                    <Plus className="w-3.5 h-3.5 text-green-600" /> Include
+                  </button>
+                  <button
+                    type="button"
+                    className={cn(
+                      "inline-flex items-center gap-1 h-7 px-2.5 text-xs font-medium rounded-sm transition-colors disabled:opacity-50",
+                      clickMode === 0
+                        ? "bg-background text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                    onClick={() => setClickMode(0)}
+                    disabled={!imageEncoded}
+                  >
+                    <Minus className="w-3.5 h-3.5 text-red-500" /> Exclude
+                  </button>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-8 px-2 text-xs text-muted-foreground"
+                  onClick={clearSelection}
+                  disabled={mask == null && pointsRef.current.length === 0}
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Clear
+                </Button>
               </div>
-              <div className="flex gap-1">
-                <Button 
-                  onClick={()=>{fileInputEl.current.click()}} 
-                  variant="secondary" 
-                  disabled={loading}>
-                  <ImageUp/> Upload
+              <div className="grid grid-cols-3 sm:flex items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 px-2.5 text-xs"
+                  onClick={() => { fileInputEl.current.click(); }}
+                  disabled={loading}
+                >
+                  <ImageUp className="w-3.5 h-3.5" /> Upload
                 </Button>
                 <Button
-                    onClick={()=>{setInputDialogOpen(true)}}
-                    variant="secondary"
-                    disabled={loading}
-                  >
-                  <ImageUp/> From URL
+                  size="sm"
+                  variant="outline"
+                  className="h-8 px-2.5 text-xs"
+                  onClick={() => { setInputDialogOpen(true); }}
+                  disabled={loading}
+                >
+                  <ImageUp className="w-3.5 h-3.5" /> URL
                 </Button>
-                <Button 
-                  onClick={cropClick} 
-                  disabled={mask==null}
-                  variant="secondary">
-                  <ImageDown/> Crop
+                <Button
+                  size="sm"
+                  variant="default"
+                  className="h-8 px-2.5 text-xs"
+                  onClick={cropClick}
+                  disabled={mask == null}
+                >
+                  <ImageDown className="w-3.5 h-3.5" /> Crop
                 </Button>
               </div>
             </div>
-            <div className="flex justify-center">
-              <canvas
-                ref={canvasEl}
-                width={512}
-                height={512}
-                onClick={imageClick}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  imageClick(event);
-                }}
-              />
+            <canvas
+              ref={canvasEl}
+              width={512}
+              height={512}
+              className="w-full aspect-square rounded-md border touch-manipulation select-none cursor-crosshair"
+              onClick={imageClick}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                imageClick(event);
+              }}
+            />
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground min-h-[20px]">
+                {loading && <LoaderCircle className="animate-spin w-3.5 h-3.5 shrink-0" />}
+                <span>{status}</span>
+              </div>
+              <Button
+                onClick={handleRequestStats}
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs text-muted-foreground"
+              >
+                Stats
+              </Button>
             </div>
+            {stats != null && (
+              <pre className="p-3 border rounded-md bg-muted text-xs overflow-x-auto">
+                {JSON.stringify(stats, null, 2)}
+              </pre>
+            )}
           </div>
         </CardContent>
-        <div className="flex flex-col p-4 gap-2">
-          <Button onClick={handleRequestStats} variant="secondary">
-            Print stats
-          </Button>
-          <pre className="p-4 border-gray-600 bg-gray-100">
-            {stats != null && JSON.stringify(stats, null, 2)}
-          </pre>
-        </div>
       </Card>
       <InputDialog 
         open={inputDialogOpen} 

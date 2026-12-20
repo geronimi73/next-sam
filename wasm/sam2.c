@@ -602,18 +602,18 @@ int sam_init(const uint8_t *buf, size_t len) {
     build_pos_embed();
     build_dense_pe();
 
-    // Scratch buffers (reuse across calls!)
+    // Scratch buffers (reuse across calls; fpn[0]/fpn[1] reuse tmpA/tmpB to cut mobile RAM)
     S.xBuf    = (float *)malloc(65536 * 96 * 4);
     S.normBuf = (float *)malloc(65536 * 96 * 4);
-    S.tmpA    = (float *)malloc(65536 * 384 * 4); // b1 qkv chunked in 2 halves!
-    S.tmpB    = (float *)malloc(65536 * 384 * 4);
+    S.tmpA    = (float *)malloc(65536 * 384 * 4); // b1 qkv chunked in 2 halves; also holds fpn[0]
+    S.tmpB    = (float *)malloc(65536 * 96 * 4);  // also holds fpn[1]
     S.qPool   = (float *)malloc(16384 * 192 * 4);
     S.stg[0]  = (float *)malloc(256 * 256 * 96 * 4);
     S.stg[1]  = (float *)malloc(128 * 128 * 192 * 4);
     S.stg[2]  = (float *)malloc(64 * 64 * 384 * 4);
     S.stg[3]  = (float *)malloc(32 * 32 * 768 * 4);
-    S.fpn[0]  = (float *)malloc(256 * 256 * 256 * 4);
-    S.fpn[1]  = (float *)malloc(128 * 128 * 256 * 4);
+    S.fpn[0]  = NULL;
+    S.fpn[1]  = NULL;
     S.fpn[2]  = (float *)malloc(64 * 64 * 256 * 4);
     S.fpn[3]  = (float *)malloc(32 * 32 * 256 * 4);
     S.hr0     = (float *)malloc(256 * 256 * 32 * 4);
@@ -621,7 +621,7 @@ int sam_init(const uint8_t *buf, size_t len) {
     S.emb     = (float *)malloc(64 * 64 * 256 * 4);
     S.packB   = (float *)malloc(KC * (NC + 8) * 4);
 
-    if (!S.posEmbed || !S.densePE || !S.tmpA || !S.tmpB || !S.fpn[0] || !S.packB) return -5;
+    if (!S.posEmbed || !S.densePE || !S.tmpA || !S.tmpB || !S.fpn[2] || !S.fpn[3] || !S.packB) return -5;
     S.ready = 1;
     return 0;
 }
@@ -723,12 +723,13 @@ int sam_encode(const float *img) {
         else if (i == 11) memcpy(S.stg[3], S.xBuf, (size_t)oM * dOut * 4);
     }
 
-    // 3. FPN neck
-    const int fpnHW[4] = {256, 128, 64, 32};
-    for (int k = 0; k < 4; k++) {
-        int s = 3 - k;
-        gemm(fpnHW[s] * fpnHW[s], 256, FPN_DIMS[k], S.stg[s], S.neckW[k], S.neckB[k], S.fpn[s], NULL, EPI_NONE);
-    }
+    // 3. FPN neck (reuse tmpA for fpn[0] and tmpB for fpn[1])
+    gemm(256 * 256, 256, FPN_DIMS[3], S.stg[0], S.neckW[3], S.neckB[3], S.tmpA, NULL, EPI_NONE);
+    gemm(256 * 256, 32, 256, S.tmpA, S.convS0W, S.convS0B, S.hr0, NULL, EPI_NONE);
+    gemm(128 * 128, 256, FPN_DIMS[2], S.stg[1], S.neckW[2], S.neckB[2], S.tmpB, NULL, EPI_NONE);
+    gemm(128 * 128, 64, 256, S.tmpB, S.convS1W, S.convS1B, S.hr1, NULL, EPI_NONE);
+    gemm(32 * 32, 256, FPN_DIMS[0], S.stg[3], S.neckW[0], S.neckB[0], S.fpn[3], NULL, EPI_NONE);
+    gemm(64 * 64, 256, FPN_DIMS[1], S.stg[2], S.neckW[1], S.neckB[1], S.fpn[2], NULL, EPI_NONE);
     for (int y = 0; y < 64; y++) {
         for (int x = 0; x < 64; x++) {
             float *d = S.fpn[2] + (y * 64 + x) * 256;
@@ -736,8 +737,6 @@ int sam_encode(const float *img) {
             for (int c = 0; c < 256; c++) d[c] += u[c];
         }
     }
-    gemm(256 * 256, 32, 256, S.fpn[0], S.convS0W, S.convS0B, S.hr0, NULL, EPI_NONE);
-    gemm(128 * 128, 64, 256, S.fpn[1], S.convS1W, S.convS1B, S.hr1, NULL, EPI_NONE);
     for (int p = 0; p < 4096; p++) {
         for (int c = 0; c < 256; c++) S.emb[p * 256 + c] = S.fpn[2][p * 256 + c] + S.noMemEmbed[c];
     }

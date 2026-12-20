@@ -411,6 +411,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 function flashAttnShader(f16, hd, bq) {
   const T = f16 ? "f16" : "f32";
   const BK_A = hd <= 32 ? 32 : 16;
+  const HD4 = hd / 4;
   return /* wgsl */`${f16 ? "enable f16;" : ""}
 struct AP {
   Nq: u32, Nkv: u32, heads: u32, qStride: u32,
@@ -424,63 +425,96 @@ struct AP {
 @group(0) @binding(4) var<uniform> p: AP;
 
 const HD: u32 = ${hd}u;
+const HD4: u32 = ${HD4}u;
 const BQA: u32 = ${bq}u;
 const BKA: u32 = ${BK_A}u;
 const SCALE: f32 = ${1.0 / Math.sqrt(hd)};
 
-var<workgroup> Ks: array<${T}, ${BK_A * hd}>;
-var<workgroup> Vs: array<${T}, ${BK_A * hd}>;
+var<workgroup> Ks: array<vec4<${T}>, ${BK_A * HD4}>;
+var<workgroup> Vs: array<vec4<${T}>, ${BK_A * HD4}>;
 
 @compute @workgroup_size(${bq}, 1, 1)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let qIdx = wg.x * BQA + li;
   let h = wg.y;
   let win = wg.z;
-  let C = p.heads * HD;
   let hOff = h * HD;
   let valid = qIdx < p.Nq;
 
-  var qVec: array<f32, ${hd}>;
-  var acc: array<f32, ${hd}>;
-  for (var d = 0u; d < HD; d++) {
-    acc[d] = 0.0;
-    qVec[d] = select(0.0, f32(qBuf[p.qOff + (win * p.Nq + qIdx) * p.qStride + hOff + d]), valid);
+  var qVec: array<vec4<${T}>, ${HD4}>;
+  var acc: array<vec4<f32>, ${HD4}>;
+  let qBase = p.qOff + (win * p.Nq + qIdx) * p.qStride + hOff;
+  for (var d = 0u; d < HD4; d++) {
+    acc[d] = vec4<f32>(0.0);
+    if (valid) {
+      let o = qBase + d * 4u;
+      qVec[d] = vec4<${T}>(qBuf[o], qBuf[o + 1u], qBuf[o + 2u], qBuf[o + 3u]);
+    } else {
+      qVec[d] = vec4<${T}>(0.0);
+    }
   }
   var m = -1e30;
   var l = 0.0;
+  var scores: array<f32, ${BK_A}>;
 
   let kvBase = win * p.Nkv;
   for (var k0 = 0u; k0 < p.Nkv; k0 += BKA) {
-    for (var it = li; it < BKA * HD; it += BQA) {
-      let kk = it / HD;
-      let d = it % HD;
+    for (var it = li; it < BKA * HD4; it += BQA) {
+      let kk = it / HD4;
+      let d = (it % HD4) * 4u;
       let gk = k0 + kk;
-      let kvRow = kvBase + gk;
-      Ks[it] = select(${T}(0.0), kBuf[p.kOff + kvRow * p.kStride + hOff + d], gk < p.Nkv);
-      Vs[it] = select(${T}(0.0), vBuf[p.vOff + kvRow * p.vStride + hOff + d], gk < p.Nkv);
+      if (gk < p.Nkv) {
+        let kvRow = kvBase + gk;
+        let ko = p.kOff + kvRow * p.kStride + hOff + d;
+        let vo = p.vOff + kvRow * p.vStride + hOff + d;
+        Ks[it] = vec4<${T}>(kBuf[ko], kBuf[ko + 1u], kBuf[ko + 2u], kBuf[ko + 3u]);
+        Vs[it] = vec4<${T}>(vBuf[vo], vBuf[vo + 1u], vBuf[vo + 2u], vBuf[vo + 3u]);
+      } else {
+        Ks[it] = vec4<${T}>(0.0);
+        Vs[it] = vec4<${T}>(0.0);
+      }
     }
     workgroupBarrier();
     if (valid) {
       let kEnd = min(BKA, p.Nkv - k0);
+      var mTile = -1e30;
       for (var kk = 0u; kk < kEnd; kk++) {
-        var dot = 0.0;
-        let kb = kk * HD;
-        for (var d = 0u; d < HD; d++) { dot += qVec[d] * f32(Ks[kb + d]); }
-        let s = dot * SCALE;
-        let mn = max(m, s);
-        let alpha = exp(m - mn);
-        let w = exp(s - mn);
-        l = l * alpha + w;
-        for (var d = 0u; d < HD; d++) { acc[d] = acc[d] * alpha + w * f32(Vs[kb + d]); }
-        m = mn;
+        var dotv = 0.0;
+        let kb = kk * HD4;
+        for (var d = 0u; d < HD4; d++) {
+          dotv += dot(vec4<f32>(qVec[d]), vec4<f32>(Ks[kb + d]));
+        }
+        let s = dotv * SCALE;
+        scores[kk] = s;
+        mTile = max(mTile, s);
       }
+      let mn = max(m, mTile);
+      let alpha = exp(m - mn);
+      l *= alpha;
+      for (var d = 0u; d < HD4; d++) { acc[d] *= alpha; }
+      for (var kk = 0u; kk < kEnd; kk++) {
+        let w = exp(scores[kk] - mn);
+        l += w;
+        let kb = kk * HD4;
+        for (var d = 0u; d < HD4; d++) {
+          acc[d] += w * vec4<f32>(Vs[kb + d]);
+        }
+      }
+      m = mn;
     }
     workgroupBarrier();
   }
   if (valid) {
     let inv = 1.0 / l;
     let oBase = p.outOff + (win * p.Nq + qIdx) * p.outStride + hOff;
-    for (var d = 0u; d < HD; d++) { outBuf[oBase + d] = ${T}(acc[d] * inv); }
+    for (var d = 0u; d < HD4; d++) {
+      let v = acc[d] * inv;
+      let o = oBase + d * 4u;
+      outBuf[o] = ${T}(v.x);
+      outBuf[o + 1u] = ${T}(v.y);
+      outBuf[o + 2u] = ${T}(v.z);
+      outBuf[o + 3u] = ${T}(v.w);
+    }
   }
 }`;
 }
@@ -773,15 +807,22 @@ export async function createSAM2WebGPU(weightsBuf) {
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error("No WebGPU adapter");
   const f16 = adapter.features.has("shader-f16");
-  const maxBind = Math.min(adapter.limits.maxStorageBufferBindingSize, 256 * 1024 * 1024);
-  const maxBuf = Math.min(adapter.limits.maxBufferSize, 256 * 1024 * 1024);
   const device = await adapter.requestDevice({
     requiredFeatures: f16 ? ["shader-f16"] : [],
-    requiredLimits: {
-      maxStorageBufferBindingSize: maxBind,
-      maxBufferSize: maxBuf,
-    },
   });
+  let deviceLostErr = null;
+  let destroying = false;
+  const onDeviceLost = device.lost.then((info) => {
+    if (destroying) return new Promise(() => {});
+    deviceLostErr = new Error(`GPU device lost: ${info.message || info.reason || "unknown"}`);
+    deviceLostErr.deviceLost = true;
+    throw deviceLostErr;
+  });
+  onDeviceLost.catch(() => {});
+  const waitDone = () => {
+    if (deviceLostErr) throw deviceLostErr;
+    return Promise.race([device.queue.onSubmittedWorkDone(), onDeviceLost]);
+  };
 
   const dv = new DataView(weightsBuf);
   if (dv.getUint32(0, true) !== MAGIC) throw new Error("Invalid SAM2 weights magic");
@@ -797,9 +838,12 @@ export async function createSAM2WebGPU(weightsBuf) {
   const S_RW = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
   const S_RO = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
 
-  // Upload raw f16 weights (u32 words) & f32 params
-  const rawWtsBuf = mkBuf(f16U16.byteLength, S_RO);
+  // Upload raw f16 weights (u32 words) & tiny patch-embed copy so rawWtsBuf can be freed after packing on f16
+  let rawWtsBuf = mkBuf(f16U16.byteLength, S_RO);
   device.queue.writeBuffer(rawWtsBuf, 0, f16U16);
+  const patchWtsBytes = 96 * 3 * 7 * 7 * 2;
+  const patchWtsBuf = mkBuf(patchWtsBytes, S_RO);
+  device.queue.writeBuffer(patchWtsBuf, 0, new Uint16Array(weightsBuf, 16, 96 * 3 * 7 * 7));
   const f32Buf = mkBuf(f32Arr.byteLength, S_RO);
   device.queue.writeBuffer(f32Buf, 0, f32Arr);
   const zeroBiasBuf = mkBuf(4096 * 4, S_RO); // zero-initialized by WebGPU spec
@@ -951,20 +995,21 @@ export async function createSAM2WebGPU(weightsBuf) {
     }
     pass.end();
     device.queue.submit([enc.finish()]);
-    await device.queue.onSubmittedWorkDone();
+    await waitDone();
+    rawWtsBuf.destroy();
+    rawWtsBuf = null;
     uboIdx = 0;
   }
 
   // Pre-allocated scratch buffers (zero per-run allocations!)
-  // Max single tensor in f16: b1 qkv = 65536*576 = 37.7M elems (75 MB).
-  // In f32, b1 is processed in 2 chunks of 32768 rows => max = 18.9M elems (75 MB)!
-  const MAX_ELEMS = f16 ? 37748736 : 25165824; // 65536*576 (f16) or 65536*384 (f32)
+  // b1 is always chunked into 2 halves so MAX_ELEMS = 65536*384 (50 MB f16 / 100 MB f32 < 128 MB default limit)
+  const MAX_ELEMS = 65536 * 384;
   const imgBuf = mkBuf(3 * 1024 * 1024 * 4, S_RO);
   const xBuf = mkBuf(65536 * 96 * elemBytes, S_RW);     // main residual stream ping-pong A
   const xBuf2 = mkBuf(65536 * 96 * elemBytes, S_RW);    // main residual stream ping-pong B
   const normBuf = mkBuf(65536 * 96 * elemBytes, S_RW);  // also holds stage outputs / tmp
-  const tmpA = mkBuf(MAX_ELEMS * elemBytes, S_RW);      // qkv / mlp / win_part / attn out
-  const tmpB = mkBuf(MAX_ELEMS * elemBytes, S_RW);      // attn out / win_part / pool / misc
+  const tmpA = mkBuf(MAX_ELEMS * elemBytes, S_RW);      // qkv / mlp / fpn[0]
+  const tmpB = mkBuf(65536 * 96 * elemBytes, S_RW);     // attn out / win_part / dc1 LN
   const dummyBuf = mkBuf(64, S_RO);
   const qPoolBuf = mkBuf(16384 * 192 * elemBytes, S_RW);
 
@@ -976,7 +1021,7 @@ export async function createSAM2WebGPU(weightsBuf) {
     mkBuf(32 * 32 * 768 * elemBytes, S_RW),
   ];
   const fpnBufs = [
-    mkBuf(256 * 256 * 256 * elemBytes, S_RW),
+    null, // fpn[0] reuses tmpA
     mkBuf(128 * 128 * 256 * elemBytes, S_RW),
     mkBuf(64 * 64 * 256 * elemBytes, S_RW),
     mkBuf(32 * 32 * 256 * elemBytes, S_RW),
@@ -1127,10 +1172,20 @@ export async function createSAM2WebGPU(weightsBuf) {
   };
 
   async function encode(imageF32) {
+    if (deviceLostErr) throw deviceLostErr;
     uboIdx = 0;
     device.queue.writeBuffer(imgBuf, 0, imageF32);
-    const enc = device.createCommandEncoder();
+    let enc = device.createCommandEncoder();
     let pass = enc.beginComputePass();
+
+    const flush = async () => {
+      pass.end();
+      device.queue.submit([enc.finish()]);
+      await waitDone();
+      uboIdx = 0;
+      enc = device.createCommandEncoder();
+      pass = enc.beginComputePass();
+    };
 
     // 1. Patch embed + pos_embed -> xBuf [65536, 96]
     {
@@ -1140,7 +1195,7 @@ export async function createSAM2WebGPU(weightsBuf) {
         layout: patchPipe.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: imgBuf } },
-          { binding: 1, resource: { buffer: rawWtsBuf } },
+          { binding: 1, resource: { buffer: patchWtsBuf } },
           { binding: 2, resource: { buffer: f32Buf } },
           { binding: 3, resource: { buffer: posEmbedBuf } },
           { binding: 4, resource: { buffer: xBuf } },
@@ -1184,7 +1239,7 @@ export async function createSAM2WebGPU(weightsBuf) {
         const outWin = isPool ? win / 2 : win;
         const outWinM = numWin * outWin * outWin;
 
-        if (!f16 && i === 1) {
+        if (i === 1) {
           const halfWin = numWin / 2;
           const halfIn = halfWin * win * win;
           const halfOut = halfWin * outWin * outWin;
@@ -1236,28 +1291,34 @@ export async function createSAM2WebGPU(weightsBuf) {
         enc.copyBufferToBuffer(curX, 0, stgBufs[s], 0, oM * dOut * elemBytes);
         pass = enc.beginComputePass();
       }
+      // Yield between heavy stages so non-preempting mobile GPUs stay responsive
+      if (i === 0 || i === 2 || i === 7) {
+        await flush();
+      }
     }
 
-    // 3. FPN neck: neckW[k] takes stgBufs[3-k] -> fpnBufs[3-k]
+    // 3. FPN neck: run level 0 (256x256) in tmpA -> hr0Buf before reusing tmpA for level 3->2 add
+    dispGemm(pass, 256 * 256, L.neckW[3], L.neckB[3], stgBufs[0], tmpA);
+    dispGemm(pass, 256 * 256, L.convS0W, L.convS0B, tmpA, hr0Buf);
     const fpnHW = [256, 128, 64, 32];
-    for (let k = 0; k < 4; k++) {
+    for (let k = 0; k < 3; k++) {
       const s = 3 - k;
       const hw = fpnHW[s];
       dispGemm(pass, hw * hw, L.neckW[k], L.neckB[k], stgBufs[s], fpnBufs[s]);
     }
+    dispGemm(pass, 128 * 128, L.convS1W, L.convS1B, fpnBufs[1], hr1Buf);
     dispMisc(pass, addPipe, Math.ceil((64 * 64 * 256) / 128), fpnBufs[2], fpnBufs[3], tmpA,
       [64 * 64 * 256, 2, 0, 0, 32, 32, 256, 0]);
-    dispGemm(pass, 256 * 256, L.convS0W, L.convS0B, fpnBufs[0], hr0Buf);
-    dispGemm(pass, 128 * 128, L.convS1W, L.convS1B, fpnBufs[1], hr1Buf);
     dispMisc(pass, addPipe, Math.ceil((64 * 64 * 256) / 128), tmpA, dummyBuf, embBuf,
       [64 * 64 * 256, 1, 0, L.noMemEmbed, 256, 0, 0, 0]);
 
     pass.end();
     device.queue.submit([enc.finish()]);
-    await device.queue.onSubmittedWorkDone();
+    await waitDone();
   }
 
   async function decode(points, maskInputF32) {
+    if (deviceLostErr) throw deviceLostErr;
     uboIdx = 0;
     const { tokens, S } = buildPromptTokens(f32Arr, L, points);
     device.queue.writeBuffer(decTokBuf, 0, f16 ? f32ToF16Array(tokens) : tokens);
@@ -1391,9 +1452,12 @@ export async function createSAM2WebGPU(weightsBuf) {
     enc.copyBufferToBuffer(iouSrc, 0, readIouBuf, 0, 16);
     device.queue.submit([enc.finish()]);
 
-    await Promise.all([
-      readMaskBuf.mapAsync(GPUMapMode.READ),
-      readIouBuf.mapAsync(GPUMapMode.READ),
+    await Promise.race([
+      Promise.all([
+        readMaskBuf.mapAsync(GPUMapMode.READ),
+        readIouBuf.mapAsync(GPUMapMode.READ),
+      ]),
+      onDeviceLost,
     ]);
     const masks = new Float32Array(readMaskBuf.getMappedRange().slice(0));
     const iouRaw = new Float32Array(readIouBuf.getMappedRange().slice(0));
@@ -1411,6 +1475,9 @@ export async function createSAM2WebGPU(weightsBuf) {
     info: { backend: "webgpu", f16 },
     encode,
     decode,
-    destroy: () => device.destroy(),
+    destroy: () => {
+      destroying = true;
+      device.destroy();
+    },
   };
 }

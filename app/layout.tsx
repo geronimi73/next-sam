@@ -4,13 +4,14 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "SAM2 Image Segmentation — Runs in Your Browser",
   description:
-    "Segment any object in your photos instantly, entirely in the browser. Powered by Meta's SAM2 model via ONNX Runtime Web — no server, no upload, full privacy.",
+    "Segment any object in your photos instantly, entirely in the browser. Powered by Meta's SAM2 model via WebGPU and WebAssembly — no server, no upload, full privacy.",
   keywords: [
     "SAM2",
     "Segment Anything Model",
     "image segmentation",
     "browser AI",
-    "ONNX Runtime",
+    "WebGPU",
+    "WebAssembly",
     "object segmentation",
     "client-side AI",
     "Meta SAM",
@@ -18,7 +19,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "SAM2 Image Segmentation — Runs in Your Browser",
     description:
-      "Segment any object in your photos instantly, entirely in the browser. Powered by Meta's SAM2 model via ONNX Runtime Web — no server, no upload, full privacy.",
+      "Segment any object in your photos instantly, entirely in the browser. Powered by Meta's SAM2 model via WebGPU and WebAssembly — no server, no upload, full privacy.",
     type: "website",
     url: "https://next-sam.vercel.app",
   },
@@ -26,7 +27,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "SAM2 Image Segmentation — Runs in Your Browser",
     description:
-      "Segment any object in your photos instantly, entirely in the browser. Powered by Meta's SAM2 model via ONNX Runtime Web.",
+      "Segment any object in your photos instantly, entirely in the browser. Powered by Meta's SAM2 model via WebGPU and WebAssembly.",
   },
 };
 

@@ -126,6 +126,7 @@ export class SAM2 {
     if (forceBackend !== "wasm") {
       try {
         this.engine = await createSAM2WebGPU(this.weightsBuf);
+        this.weightsBuf = null; // free 60 MB JS ArrayBuffer immediately
         return { success: true, device: this.engine.info.f16 ? "webgpu (f16)" : "webgpu (f32)" };
       } catch (e) {
         console.warn("WebGPU unavailable, falling back to WASM:", e);
@@ -134,9 +135,11 @@ export class SAM2 {
 
     try {
       this.engine = await createSAM2Wasm(this.weightsBuf);
+      this.weightsBuf = null; // free 60 MB JS ArrayBuffer immediately
       return { success: true, device: "wasm" };
     } catch (e) {
       console.error("WASM backend failed:", e);
+      this.weightsBuf = null;
       return { success: false, device: null };
     }
   }

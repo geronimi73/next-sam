@@ -10,20 +10,24 @@ export default function HeaderLinks({ githubUrl, blogUrl }) {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => window.open(blogUrl, "_blank")}
+          asChild
         >
-          <BookOpen className="w-4 h-4 mr-2" />
-          Blog
+          <a href={blogUrl} target="_blank" rel="noopener noreferrer">
+            <BookOpen className="w-4 h-4 mr-2" />
+            Blog
+          </a>
         </Button>
       )}
       {githubUrl && (
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => window.open(githubUrl, "_blank")}
+          asChild
         >
-          <Github className="w-4 h-4 mr-2" />
-          View on GitHub
+          <a href={githubUrl} target="_blank" rel="noopener noreferrer">
+            <Github className="w-4 h-4 mr-2" />
+            View on GitHub
+          </a>
         </Button>
       )}
     </div>

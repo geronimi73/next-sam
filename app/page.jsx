@@ -326,7 +326,7 @@ export default function Home() {
       <Card className="w-full max-w-2xl">
         <HeaderLinks
           githubUrl="https://github.com/geronimi73/next-sam"
-          blogUrl="https://medium.com/@geronimo7"
+          blogUrl="https://geronimo-labs.com/blog/"
         />
         <CardHeader>
           <CardTitle>

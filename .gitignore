@@ -13,3 +13,4 @@ notebooks/.ipynb_checkpoints/SAM2-to-ONNX-checkpoint.ipynb
 *.pt
 *.onnx
 *.ort
+__pycache__

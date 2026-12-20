@@ -20,7 +20,6 @@
     "lucide": "^0.456.0",
     "lucide-react": "^0.455.0",
     "next": "^16.5.3",
-    "onnxruntime-web": "^1.20.0",
     "react": "^19",
     "react-dom": "^19",
     "tailwind-merge": "^2.5.4",

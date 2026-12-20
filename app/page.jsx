@@ -130,13 +130,15 @@ export default function Home() {
 
   // Decoding finished -> parse result and update mask
   const handleDecodingResults = (decodingResults) => {
-    // SAM2 returns 3 mask along with scores -> select best one
-    const maskTensors = decodingResults.masks;
-    const [bs, noMasks, width, height] = maskTensors.dims;
-    const maskScores = decodingResults.iou_predictions.cpuData;
-    const bestMaskIdx = maskScores.indexOf(Math.max(...maskScores));
-    const bestMaskArray = sliceTensor(maskTensors, bestMaskIdx)
-    let bestMaskCanvas = float32ArrayToCanvas(bestMaskArray, width, height)
+    // SAM2 returns 3 masks along with IoU scores -> select best one
+    const { masks, dims, iouPredictions } = decodingResults;
+    const [, , width, height] = dims;
+    let bestMaskIdx = 0;
+    for (let i = 1; i < iouPredictions.length; i++) {
+      if (iouPredictions[i] > iouPredictions[bestMaskIdx]) bestMaskIdx = i;
+    }
+    const bestMaskArray = sliceTensor({ data: masks, dims }, bestMaskIdx);
+    let bestMaskCanvas = float32ArrayToCanvas(bestMaskArray, width, height);
     bestMaskCanvas = resizeCanvas(bestMaskCanvas, imageSize);
 
     setMask(bestMaskCanvas);
@@ -224,7 +226,8 @@ export default function Home() {
         type: "module",
       });
       samWorker.current.addEventListener("message", onWorkerMessage);
-      samWorker.current.postMessage({ type: "ping" });
+      const forceBackend = new URLSearchParams(window.location.search).get("backend");
+      samWorker.current.postMessage({ type: "ping", data: { forceBackend } });
 
       setLoading(true);
     }
@@ -332,7 +335,7 @@ export default function Home() {
           <CardTitle>
             <div className="flex flex-col gap-2">
               <p>
-                Clientside Image Segmentation with onnxruntime-web and Meta's SAM2
+                Clientside Image Segmentation with WebGPU / WASM and Meta's SAM2
               </p>
               <p
                 className={cn(
@@ -351,15 +354,7 @@ export default function Home() {
           <CardDescription className="text-sm text-muted-foreground space-y-1 pt-1">
             <p>
               Cut out any object from a photo — entirely in your browser, nothing is uploaded to a server.
-              The model runs locally using{" "}
-              <a
-                href="https://onnxruntime.ai"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline hover:text-foreground"
-              >
-                ONNX Runtime Web
-              </a>{" "}
+              The model runs locally using custom WebGPU shaders (with a standalone WebAssembly fallback)
               and Meta's{" "}
               <a
                 href="https://ai.meta.com/sam2"

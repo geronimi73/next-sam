@@ -1,5 +1,4 @@
 import { SAM2 } from "./SAM2";
-import { Tensor } from "onnxruntime-web";
 
 const sam = new SAM2();
 
@@ -11,53 +10,41 @@ const stats = {
 };
 
 self.onmessage = async (e) => {
-  // console.log("worker received message")
-
   const { type, data } = e.data;
 
   if (type === "ping") {
     self.postMessage({ type: "downloadInProgress" });
     const startTime = performance.now();
     await sam.downloadModels();
-    const durationMs = performance.now() - startTime;
-    stats.downloadModelsTime.push(durationMs);
+    stats.downloadModelsTime.push(performance.now() - startTime);
 
     self.postMessage({ type: "loadingInProgress" });
-    const report = await sam.createSessions();
-
+    const report = await sam.createSessions(data?.forceBackend);
     stats.device = report.device;
 
     self.postMessage({ type: "pong", data: report });
     self.postMessage({ type: "stats", data: stats });
   } else if (type === "encodeImage") {
-    const { float32Array, shape } = data;
-    const imgTensor = new Tensor("float32", float32Array, shape);
-
     const startTime = performance.now();
-    await sam.encodeImage(imgTensor);
+    await sam.encodeImage(data.float32Array);
     const durationMs = performance.now() - startTime;
     stats.encodeImageTimes.push(durationMs);
 
     self.postMessage({
       type: "encodeImageDone",
-      data: { durationMs: durationMs },
+      data: { durationMs },
     });
     self.postMessage({ type: "stats", data: stats });
   } else if (type === "decodeMask") {
-    const {points, maskArray, maskShape} = data;
-
+    const { points, maskArray } = data;
     const startTime = performance.now();
+    const res = await sam.decode(points, maskArray);
+    stats.decodeTimes.push(performance.now() - startTime);
 
-    let decodingResults 
-    if (maskArray) {
-      const maskTensor = new Tensor("float32", maskArray, maskShape);
-      decodingResults = await sam.decode(points, maskTensor); 
-    } else {
-      decodingResults = await sam.decode(points); 
-    }
-    // decodingResults = Tensor [B=1, Masks, W, H]
-
-    self.postMessage({ type: "decodeMaskResult", data: decodingResults });
+    self.postMessage(
+      { type: "decodeMaskResult", data: res },
+      [res.masks.buffer, res.iouPredictions.buffer]
+    );
     self.postMessage({ type: "stats", data: stats });
   } else if (type === "stats") {
     self.postMessage({ type: "stats", data: stats });

@@ -1,178 +1,151 @@
-import path from "path";
+import { createSAM2WebGPU } from "./sam2-webgpu";
 
-import * as ort from "onnxruntime-web/all";
-// ort.env.wasm.numThreads=1
-// ort.env.wasm.simd = false;
+const WEIGHTS_URL =
+  process.env.NEXT_PUBLIC_SAM2_WEIGHTS_URL ||
+  "https://huggingface.co/g-ronimo/sam2-tiny/resolve/main/sam2_hiera_tiny_fp16.bin";
+const CACHE_DB = "next-sam-cache";
+const CACHE_KEY = "sam2-hiera-tiny-fp16-v1";
 
-const ENCODER_URL =
-  "https://huggingface.co/g-ronimo/sam2-tiny/resolve/main/sam2_hiera_tiny_encoder.with_runtime_opt.ort";
-const DECODER_URL =
-  "https://huggingface.co/g-ronimo/sam2-tiny/resolve/main/sam2_hiera_tiny_decoder_pr1.onnx";
+function openCache() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(CACHE_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("models");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function cacheGet(key) {
+  try {
+    const db = await openCache();
+    return await new Promise((resolve) => {
+      const req = db.transaction("models", "readonly").objectStore("models").get(key);
+      req.onsuccess = () => { db.close(); resolve(req.result || null); };
+      req.onerror = () => { db.close(); resolve(null); };
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function cachePut(key, buf) {
+  try {
+    const db = await openCache();
+    await new Promise((resolve) => {
+      const tx = db.transaction("models", "readwrite");
+      tx.objectStore("models").put(buf, key);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); resolve(); };
+    });
+  } catch (e) {
+    console.warn("IndexedDB cache write failed:", e);
+  }
+}
+
+async function createSAM2Wasm(weightsBuf) {
+  const resp = await fetch("/sam2.wasm");
+  if (!resp.ok) throw new Error(`Failed to fetch /sam2.wasm (${resp.status})`);
+  const { instance } = await WebAssembly.instantiate(await resp.arrayBuffer(), {
+    env: { emscripten_notify_memory_growth() {} },
+  });
+  const ex = instance.exports;
+  ex._initialize();
+
+  const wPtr = ex.sam_malloc(weightsBuf.byteLength);
+  if (!wPtr) throw new Error("WASM out of memory for weights");
+  new Uint8Array(ex.memory.buffer, wPtr, weightsBuf.byteLength).set(new Uint8Array(weightsBuf));
+  const rc = ex.sam_init(wPtr, weightsBuf.byteLength);
+  ex.sam_free(wPtr);
+  if (rc !== 0) throw new Error(`sam_init failed (${rc})`);
+
+  return {
+    info: { backend: "wasm", f16: false },
+    async encode(imageF32) {
+      const ptr = ex.sam_malloc(imageF32.byteLength);
+      if (!ptr) throw new Error("WASM out of memory for image");
+      new Float32Array(ex.memory.buffer, ptr, imageF32.length).set(imageF32);
+      const r = ex.sam_encode(ptr);
+      ex.sam_free(ptr);
+      if (r !== 0) throw new Error(`sam_encode failed (${r})`);
+    },
+    async decode(points, maskInputF32) {
+      const n = points.length;
+      const cPtr = ex.sam_malloc(n * 8);
+      const lPtr = ex.sam_malloc(n * 4);
+      const mInPtr = maskInputF32 ? ex.sam_malloc(65536 * 4) : 0;
+      const mOutPtr = ex.sam_malloc(3 * 65536 * 4);
+      const iouPtr = ex.sam_malloc(12);
+      try {
+        const coords = new Float32Array(n * 2);
+        const labels = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+          coords[i * 2] = points[i].x;
+          coords[i * 2 + 1] = points[i].y;
+          labels[i] = points[i].label;
+        }
+        new Float32Array(ex.memory.buffer, cPtr, n * 2).set(coords);
+        new Float32Array(ex.memory.buffer, lPtr, n).set(labels);
+        if (maskInputF32) new Float32Array(ex.memory.buffer, mInPtr, 65536).set(maskInputF32);
+        const r = ex.sam_decode(n, cPtr, lPtr, mInPtr, maskInputF32 ? 1 : 0, mOutPtr, iouPtr);
+        if (r !== 0) throw new Error(`sam_decode failed (${r})`);
+        const masks = new Float32Array(ex.memory.buffer, mOutPtr, 3 * 65536).slice();
+        const iouPredictions = new Float32Array(ex.memory.buffer, iouPtr, 3).slice();
+        return { masks, dims: [1, 3, 256, 256], iouPredictions };
+      } finally {
+        ex.sam_free(cPtr);
+        ex.sam_free(lPtr);
+        if (mInPtr) ex.sam_free(mInPtr);
+        ex.sam_free(mOutPtr);
+        ex.sam_free(iouPtr);
+      }
+    },
+    destroy() {},
+  };
+}
 
 export class SAM2 {
-  bufferEncoder = null;
-  bufferDecoder = null;
-  sessionEncoder = null;
-  sessionDecoder = null;
-  image_encoded = null;
-
-  constructor() {}
+  weightsBuf = null;
+  engine = null;
 
   async downloadModels() {
-    this.bufferEncoder = await this.downloadModel(ENCODER_URL);
-    this.bufferDecoder = await this.downloadModel(DECODER_URL);
+    let buf = await cacheGet(CACHE_KEY);
+    if (buf && buf.byteLength > 0) {
+      this.weightsBuf = buf;
+      return;
+    }
+    const resp = await fetch(WEIGHTS_URL, { mode: "cors" });
+    if (!resp.ok) throw new Error(`Failed to fetch weights (${resp.status})`);
+    buf = await resp.arrayBuffer();
+    this.weightsBuf = buf;
+    await cachePut(CACHE_KEY, buf);
   }
 
-  async downloadModel(url) {
-    // step 1: check if cached
-    const root = await navigator.storage.getDirectory();
-    const filename = path.basename(url);
+  async createSessions(forceBackend) {
+    if (!this.weightsBuf) return { success: false, device: null };
 
-    let fileHandle = await root
-      .getFileHandle(filename)
-      .catch((e) => console.error("File does not exist:", filename, e));
-
-    if (fileHandle) {
-      const file = await fileHandle.getFile();
-      if (file.size > 0) return await file.arrayBuffer();
-    }
-
-    // step 2: download if not cached
-    // console.log("File " + filename + " not in cache, downloading from " + url);
-    console.log("File not in cache, downloading from " + url);
-    let buffer = null;
-    try {
-      buffer = await fetch(url, {
-        headers: new Headers({
-          Origin: location.origin,
-        }),
-        mode: "cors",
-      }).then((response) => response.arrayBuffer());
-    } catch (e) {
-      console.error("Download of " + url + " failed: ", e);
-      return null;
-    }
-
-    // step 3: store
-    try {
-      const fileHandle = await root.getFileHandle(filename, { create: true });
-      const writable = await fileHandle.createWritable();
-      await writable.write(buffer);
-      await writable.close();
-
-      console.log("Stored " + filename);
-    } catch (e) {
-      console.error("Storage of " + filename + " failed: ", e);
-    }
-
-    return buffer;
-  }
-
-  async createSessions() {
-    const success =
-      (await this.getEncoderSession()) && (await this.getDecoderSession());
-
-    return {
-      success: success,
-      device: success ? this.sessionEncoder[1] : null,
-    };
-  }
-
-  async getORTSession(model) {
-    /** Creating a session with executionProviders: {"webgpu", "cpu"} fails
-     *  => "Error: multiple calls to 'initWasm()' detected."
-     *  but ONLY in Safari and Firefox (wtf)
-     *  seems to be related to web worker, see https://github.com/microsoft/onnxruntime/issues/22113
-     *  => loop through each ep, catch e if not available and move on
-     */
-    let session = null;
-    for (let ep of ["webgpu", "cpu"]) {
+    if (forceBackend !== "wasm") {
       try {
-        session = await ort.InferenceSession.create(model, {
-          executionProviders: [ep],
-        });
+        this.engine = await createSAM2WebGPU(this.weightsBuf);
+        return { success: true, device: this.engine.info.f16 ? "webgpu (f16)" : "webgpu (f32)" };
       } catch (e) {
-        console.error(e);
-        continue;
+        console.warn("WebGPU unavailable, falling back to WASM:", e);
       }
+    }
 
-      return [session, ep];
+    try {
+      this.engine = await createSAM2Wasm(this.weightsBuf);
+      return { success: true, device: "wasm" };
+    } catch (e) {
+      console.error("WASM backend failed:", e);
+      return { success: false, device: null };
     }
   }
 
-  async getEncoderSession() {
-    if (!this.sessionEncoder)
-      this.sessionEncoder = await this.getORTSession(this.bufferEncoder);
-
-    return this.sessionEncoder;
+  async encodeImage(float32Array) {
+    await this.engine.encode(float32Array);
   }
 
-  async getDecoderSession() {
-    if (!this.sessionDecoder)
-      this.sessionDecoder = await this.getORTSession(this.bufferDecoder);
-
-    return this.sessionDecoder;
-  }
-
-  async encodeImage(inputTensor) {
-    const [session, device] = await this.getEncoderSession();
-    const results = await session.run({ image: inputTensor });
-
-    this.image_encoded = {
-      high_res_feats_0: results[session.outputNames[0]],
-      high_res_feats_1: results[session.outputNames[1]],
-      image_embed: results[session.outputNames[2]],
-    };
-  }
-
-  async decode(points, masks) {
-    const [session, device] = await this.getDecoderSession();
-
-    const flatPoints = points.map((point) => {
-      return [point.x, point.y];
-    });
-
-    const flatLabels = points.map((point) => {
-      return point.label;
-    });
-
-    console.log({
-      flatPoints,
-      flatLabels,
-      masks
-    });
-
-    let mask_input, has_mask_input
-    if (masks) {
-      mask_input = masks
-      has_mask_input = new ort.Tensor("float32", [1], [1])
-    } else {
-      // dummy data
-      mask_input = new ort.Tensor(
-        "float32",
-        new Float32Array(256 * 256),
-        [1, 1, 256, 256]
-      )
-      has_mask_input = new ort.Tensor("float32", [0], [1])
-    }
-
-    const inputs = {
-      image_embed: this.image_encoded.image_embed,
-      high_res_feats_0: this.image_encoded.high_res_feats_0,
-      high_res_feats_1: this.image_encoded.high_res_feats_1,
-      point_coords: new ort.Tensor("float32", flatPoints.flat(), [
-        1,
-        flatPoints.length,
-        2,
-      ]),
-      point_labels: new ort.Tensor("float32", flatLabels, [
-        1,
-        flatLabels.length,
-      ]),
-      mask_input: mask_input,
-      has_mask_input: has_mask_input,
-    };
-
-    return await session.run(inputs);
+  async decode(points, maskArray) {
+    return await this.engine.decode(points, maskArray || null);
   }
 }
